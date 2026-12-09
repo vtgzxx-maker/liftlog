@@ -39,5 +39,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="v1.${GITHUB_RUN_NUMBER}"
+          TAG="v2.${GITHUB_RUN_NUMBER}"
           gh release create "$TAG" ObLik-pidyomiv.apk --title "Облік підйомів $TAG" --notes "Автоматична збірка" --latest

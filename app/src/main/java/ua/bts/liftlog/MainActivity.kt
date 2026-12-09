@@ -17,6 +17,8 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -26,6 +28,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import org.json.JSONObject
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.text.SimpleDateFormat
@@ -68,6 +71,14 @@ class MainActivity : Activity() {
     private var pendingBt: (() -> Unit)? = null
     private var serverSocket: BluetoothServerSocket? = null
     private var waitDialog: AlertDialog? = null
+    private val handler = Handler(Looper.getMainLooper())
+    private var syncing = false
+    private var resumed = false
+    private var cloudLine = ""
+    private val autoSync = Runnable { cloudSync(true) }
+    private val periodic = object : Runnable {
+        override fun run() { cloudSync(true); handler.postDelayed(this, 30_000) }
+    }
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
@@ -78,12 +89,128 @@ class MainActivity : Activity() {
         cur = Cal.currentIndex()
         buildUi()
         render()
-        if (role == null) askRole()
+        if (role == null) askRole() else ensureCode()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        resumed = true
+        handler.removeCallbacks(periodic)
+        handler.post(periodic)
     }
 
     override fun onPause() {
         super.onPause()
+        resumed = false
+        handler.removeCallbacks(periodic)
         Store.save(this)
+    }
+
+    // ---------- internet sync ----------
+
+    private fun saved() {
+        Store.save(this); render()
+        handler.removeCallbacks(autoSync)
+        handler.postDelayed(autoSync, 1500)
+    }
+
+    private fun timeNow() = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
+
+    private fun cloudSync(quiet: Boolean) {
+        if (syncing || Cloud.code(this) == null) {
+            if (!quiet && Cloud.code(this) == null) ensureCode()
+            return
+        }
+        syncing = true
+        if (!quiet) { cloudLine = "Синхронізація…"; render() }
+        thread {
+            try {
+                val remote = Cloud.fetch(this)
+                val patch = onMain {
+                    Store.merge(remote)
+                    val p = JSONObject()
+                    for ((k, d) in Store.days) {
+                        val r = remote[k]
+                        if (d.editAt > (r?.editAt ?: 0L)) p.put("$k/e", Cloud.editJson(d))
+                        if (d.sigAt > (r?.sigAt ?: 0L)) p.put("$k/s", Cloud.sigJson(d))
+                    }
+                    Store.save(this); render()
+                    p
+                }
+                Cloud.push(this, patch)
+                onMain {
+                    Store.lastSync = System.currentTimeMillis()
+                    cloudLine = "✓ Синхронізовано через інтернет о ${timeNow()}"
+                    Store.save(this); render()
+                    if (!quiet) toast("Синхронізовано ✓")
+                }
+            } catch (e: Exception) {
+                onMain {
+                    cloudLine = "Немає зв'язку — дані збережено на телефоні (${timeNow()})"
+                    render()
+                    if (!quiet) toast("Не вдалося синхронізувати: ${e.message ?: "немає інтернету"}")
+                }
+            } finally {
+                syncing = false
+            }
+        }
+    }
+
+    private fun ensureCode() {
+        if (Cloud.code(this) != null) return
+        if (role == ADMIN) {
+            Cloud.setCode(this, Cloud.newCode())
+            showCode(true)
+            cloudSync(true)
+        } else if (role == OPERATOR) askCode()
+    }
+
+    private fun showCode(first: Boolean) {
+        val code = Cloud.code(this)
+        if (code == null) { ensureCode(); return }
+        val msg = (if (first) "Для вашого журналу створено код. Надішліть його погрузчику — він введе його у своїй програмі.\n\n" else "") +
+            "Код журналу:\n\n${Cloud.pretty(code)}"
+        val b = AlertDialog.Builder(this).setTitle("Код журналу").setMessage(msg)
+            .setPositiveButton("Надіслати") { _, _ ->
+                val i = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_TEXT, "Код журналу «Облік підйомів»: ${Cloud.pretty(code)}")
+                }
+                startActivity(Intent.createChooser(i, "Надіслати код"))
+            }
+            .setNegativeButton("Закрити", null)
+        if (!first) b.setNeutralButton("Ввести інший") { _, _ -> askCode() }
+        b.show()
+    }
+
+    private fun askCode() {
+        val input = EditText(this).apply {
+            hint = "XXXX-XXXX-XXXX-XXXX-XXXX"; textSize = 18f
+            setText(Cloud.code(this@MainActivity)?.let { Cloud.pretty(it) } ?: "")
+        }
+        val box = LinearLayout(this).apply { setPadding(dp(20), dp(8), dp(20), 0); addView(input, lp(-1, -2)) }
+        AlertDialog.Builder(this).setTitle("Введіть код журналу")
+            .setMessage("Код дає адміністратор (його видно в адміністратора: «Ще» → «Код журналу»).")
+            .setView(box)
+            .setPositiveButton("Зберегти") { _, _ ->
+                val c = Cloud.normalize(input.text.toString())
+                if (c.length < 16) { toast("Код закороткий — перевірте його"); askCode() }
+                else { Cloud.setCode(this, c); cloudSync(false) }
+            }
+            .setNegativeButton("Пізніше", null)
+            .show()
+    }
+
+    private fun moreMenu() {
+        val items = arrayOf("Надіслати звіт за місяць", "Код журналу", "Синхронізація по Bluetooth", "Змінити роль")
+        AlertDialog.Builder(this).setItems(items) { _, w ->
+            when (w) {
+                0 -> shareMonth()
+                1 -> showCode(false)
+                2 -> syncMenu()
+                3 -> askRole()
+            }
+        }.show()
     }
 
     // ---------- UI ----------
@@ -176,9 +303,9 @@ class MainActivity : Activity() {
         // bottom bar
         val bar = LinearLayout(this).apply { setPadding(dp(8), dp(8), dp(8), dp(10)); setBackgroundColor(Color.WHITE) }
         fun add(b: Button) { val l = lp(0, dp(52), 1f); l.setMargins(dp(4), 0, dp(4), 0); bar.addView(b, l) }
-        add(btn("Синхронізувати", INK, YELLOW) { syncMenu() })
+        add(btn("Оновити", INK, YELLOW) { cloudSync(false) })
         add(btn("Підсумок", GREY, INK) { showSummary() })
-        add(btn("Надіслати", GREY, INK) { shareMonth() })
+        add(btn("Ще…", GREY, INK) { moreMenu() })
         root.addView(bar)
 
         setContentView(root)
@@ -206,8 +333,12 @@ class MainActivity : Activity() {
         kCash.text = "${t.cash}"; kCard.text = "${t.card}"; kTotal.text = "${t.total}"
         kSigned.text = if (t.filled == 0) "За цей місяць ще немає записів"
         else "Підписано днів: ${t.signed} з ${t.filled}"
-        syncTv.text = if (Store.lastSync == 0L) "Синхронізації ще не було"
-        else "Остання синхронізація: " + SimpleDateFormat("dd.MM.yyyy HH:mm", Locale.getDefault()).format(Date(Store.lastSync))
+        syncTv.text = when {
+            Cloud.code(this) == null -> "Код журналу не вказано — «Ще» → «Код журналу»"
+            cloudLine.isNotEmpty() -> cloudLine
+            Store.lastSync == 0L -> "Синхронізації ще не було"
+            else -> "Остання синхронізація: " + SimpleDateFormat("dd.MM.yyyy HH:mm", Locale.getDefault()).format(Date(Store.lastSync))
+        }
 
         list.removeAllViews()
         val today = Cal.today()
@@ -247,6 +378,7 @@ class MainActivity : Activity() {
                 role = if (w == 0) ADMIN else OPERATOR
                 getSharedPreferences("log", 0).edit().putString("role", role).apply()
                 render()
+                ensureCode()
             }
             .setCancelable(role != null)
             .show()
@@ -316,7 +448,7 @@ class MainActivity : Activity() {
                 if (cash != d.cash || card != d.card || n != d.note) {
                     val nd = Store.days.getOrPut(x.key) { Day() }
                     nd.cash = cash; nd.card = card; nd.note = n; nd.editAt = System.currentTimeMillis()
-                    Store.save(this); render()
+                    saved()
                 }
             }
             .setNegativeButton("Скасувати", null)
@@ -326,7 +458,7 @@ class MainActivity : Activity() {
     private fun signDay(x: Cal.D) {
         val d = Store.get(x.key)
         if (d.total == 0 && !d.signed) {
-            Toast.makeText(this, "За цей день ще немає підйомів. Синхронізуйтеся з адміністратором.", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "За цей день ще немає підйомів. Натисніть «Оновити».", Toast.LENGTH_LONG).show()
             return
         }
         val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(8), dp(16), 0) }
@@ -349,7 +481,7 @@ class MainActivity : Activity() {
             b.setNeutralButton("Скасувати підпис") { _, _ ->
                 val nd = Store.days.getOrPut(x.key) { Day() }
                 nd.signed = false; nd.sig = ""; nd.sigAt = System.currentTimeMillis()
-                Store.save(this); render()
+                saved()
             }
             b.show()
         } else {
@@ -366,7 +498,7 @@ class MainActivity : Activity() {
                         val nd = Store.days.getOrPut(x.key) { Day() }
                         nd.signed = true; nd.sigCash = nd.cash; nd.sigCard = nd.card
                         nd.sig = pad.export(); nd.sigAt = System.currentTimeMillis()
-                        Store.save(this); render(); dlg.dismiss()
+                        saved(); dlg.dismiss()
                     }
                 }
             }
@@ -559,8 +691,8 @@ class MainActivity : Activity() {
         }
         onMain {
             Store.lastSync = System.currentTimeMillis()
-            Store.save(this); render(); hideWait()
-            toast("Синхронізовано ✓")
+            hideWait(); saved()
+            toast("Синхронізовано по Bluetooth ✓")
         }
     }
 

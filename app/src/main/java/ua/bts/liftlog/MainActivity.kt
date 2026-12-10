@@ -22,7 +22,12 @@ import android.os.Looper
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.text.Editable
+import android.text.Html
+import android.text.InputType
+import android.text.TextWatcher
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -66,6 +71,10 @@ class MainActivity : Activity() {
     private lateinit var kCard: TextView
     private lateinit var kTotal: TextView
     private lateinit var kSigned: TextView
+    private lateinit var kPay: TextView
+    private lateinit var sCash: TextView
+    private lateinit var sCard: TextView
+    private lateinit var sTotal: TextView
     private lateinit var prevBtn: Button
     private lateinit var nextBtn: Button
     private var pendingBt: (() -> Unit)? = null
@@ -75,6 +84,7 @@ class MainActivity : Activity() {
     private var syncing = false
     private var resumed = false
     private var cloudLine = ""
+    private var stepHook: () -> Unit = {}
     private val autoSync = Runnable { cloudSync(true) }
     private val periodic = object : Runnable {
         override fun run() { cloudSync(true); handler.postDelayed(this, 30_000) }
@@ -133,6 +143,8 @@ class MainActivity : Activity() {
                         val r = remote[k]
                         if (d.editAt > (r?.editAt ?: 0L)) p.put("$k/e", Cloud.editJson(d))
                         if (d.sigAt > (r?.sigAt ?: 0L)) p.put("$k/s", Cloud.sigJson(d))
+                        if (d.payAAt > (r?.payAAt ?: 0L)) p.put("$k/pa", Cloud.payAJson(d))
+                        if (d.payOAt > (r?.payOAt ?: 0L)) p.put("$k/po", Cloud.payOJson(d))
                     }
                     Store.save(this); render()
                     p
@@ -202,15 +214,52 @@ class MainActivity : Activity() {
     }
 
     private fun moreMenu() {
-        val items = arrayOf("Надіслати звіт за місяць", "Код журналу", "Синхронізація по Bluetooth", "Змінити роль")
-        AlertDialog.Builder(this).setItems(items) { _, w ->
-            when (w) {
-                0 -> shareMonth()
-                1 -> showCode(false)
-                2 -> syncMenu()
-                3 -> askRole()
+        val actions = ArrayList<Pair<String, () -> Unit>>()
+        actions.add("Підтвердити оплату за весь місяць" to { payMonth() })
+        if (role == ADMIN) actions.add("Ціни за підйом" to { editPrices() })
+        actions.add("Надіслати звіт за місяць" to { shareMonth() })
+        actions.add("Код журналу" to { showCode(false) })
+        actions.add("Синхронізація по Bluetooth" to { syncMenu() })
+        actions.add("Змінити роль" to { askRole() })
+        AlertDialog.Builder(this).setItems(actions.map { it.first }.toTypedArray()) { _, w -> actions[w].second() }.show()
+    }
+
+    private fun editPrices() {
+        fun field(v: Int) = EditText(this).apply { inputType = InputType.TYPE_CLASS_NUMBER; setText("$v"); textSize = 18f }
+        val c = field(Prices.cash); val k = field(Prices.card)
+        val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(8), dp(20), 0) }
+        body.addView(tv("Готівка, грн за підйом", 14f, CASH, true)); body.addView(c)
+        body.addView(tv("Безнал, грн за підйом", 14f, CARD, true)); body.addView(k)
+        body.addView(tv("Нові ціни діють для днів, які ви ще не заповнювали. Уже внесені дні зберігають свою ціну — її можна змінити у вікні дня.", 13f, MUTED).apply { setPadding(0, dp(8), 0, 0) })
+        AlertDialog.Builder(this).setTitle("Ціни за підйом").setView(body)
+            .setPositiveButton("Зберегти") { _, _ ->
+                c.text.toString().toIntOrNull()?.let { if (it > 0) Prices.cash = it }
+                k.text.toString().toIntOrNull()?.let { if (it > 0) Prices.card = it }
+                Prices.save(this); render()
             }
-        }.show()
+            .setNegativeButton("Скасувати", null).show()
+    }
+
+    private fun payMonth() {
+        val admin = role == ADMIN
+        val todo = Cal.dayList(cur).map { it.key to Store.get(it.key) }.filter { (_, d) ->
+            d.amount > 0 && (if (admin) !(d.payA && d.payAAmt == d.amount) else !(d.payO && d.payOAmt == d.amount))
+        }
+        if (todo.isEmpty()) { toast("За цей місяць немає днів, де потрібне ваше підтвердження оплати"); return }
+        val total = todo.sumOf { it.second.amount }
+        val (y, m) = Cal.months[cur]
+        AlertDialog.Builder(this).setTitle("Оплата за ${Cal.MON[m]} $y")
+            .setMessage("Підтвердити оплату ${money(total)} за ${todo.size} дн.?")
+            .setPositiveButton("Підтвердити") { _, _ ->
+                val now = System.currentTimeMillis()
+                for ((k, _) in todo) {
+                    val nd = Store.days.getOrPut(k) { Day() }
+                    if (admin) { nd.payA = true; nd.payAAmt = nd.amount; nd.payAAt = now }
+                    else { nd.payO = true; nd.payOAmt = nd.amount; nd.payOAt = now }
+                }
+                saved()
+            }
+            .setNegativeButton("Скасувати", null).show()
     }
 
     // ---------- UI ----------
@@ -264,23 +313,27 @@ class MainActivity : Activity() {
         head.addView(nav)
 
         val kpi = LinearLayout(this).apply { setPadding(0, dp(10), 0, 0) }
-        fun box(label: String, color: Int): TextView {
+        fun box(label: String, color: Int): Pair<TextView, TextView> {
             val b = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL; background = rounded(INK, 12)
                 setPadding(dp(10), dp(6), dp(10), dp(8))
             }
             b.addView(tv(label, 12f, Color.rgb(207, 201, 187)))
-            val v = tv("0", 26f, color, true)
+            val v = tv("0", 24f, color, true)
             b.addView(v)
+            val sum = tv("0 грн", 13f, Color.WHITE, true)
+            b.addView(sum)
             val l = lp(0, -2, 1f); l.setMargins(dp(3), 0, dp(3), 0)
             kpi.addView(b, l)
-            return v
+            return v to sum
         }
-        kCash = box("Готівка", Color.rgb(126, 226, 157))
-        kCard = box("Безнал", Color.rgb(157, 189, 255))
-        kTotal = box("Разом", YELLOW)
+        box("Готівка", Color.rgb(126, 226, 157)).let { kCash = it.first; sCash = it.second }
+        box("Безнал", Color.rgb(157, 189, 255)).let { kCard = it.first; sCard = it.second }
+        box("Разом", YELLOW).let { kTotal = it.first; sTotal = it.second }
         head.addView(kpi)
-        kSigned = tv("", 13f, INK, true).apply { setPadding(dp(3), dp(8), 0, 0) }
+        kPay = tv("", 14f, INK, true).apply { setPadding(dp(3), dp(8), 0, 0) }
+        head.addView(kPay)
+        kSigned = tv("", 13f, INK, true).apply { setPadding(dp(3), dp(2), 0, 0) }
         head.addView(kSigned)
         syncTv = tv("", 12f, INK).apply { setPadding(dp(3), dp(2), 0, 0) }
         head.addView(syncTv)
@@ -292,7 +345,7 @@ class MainActivity : Activity() {
         // column header
         root.addView(rowLayout(
             tv("Дата", 12f, MUTED, true), tv("Готівка", 12f, MUTED, true),
-            tv("Безнал", 12f, MUTED, true), tv("Разом", 12f, MUTED, true), tv("Підпис", 12f, MUTED, true)
+            tv("Безнал", 12f, MUTED, true), tv("Сума", 12f, MUTED, true), tv("Статус", 12f, MUTED, true)
         ).apply { setPadding(dp(14), dp(8), dp(14), dp(4)) })
 
         val scroll = ScrollView(this)
@@ -331,6 +384,9 @@ class MainActivity : Activity() {
         roleTv.text = when (role) { ADMIN -> "Адміністратор"; OPERATOR -> "Погрузчик"; else -> "Роль?" }
         val t = Cal.monthTotal(cur)
         kCash.text = "${t.cash}"; kCard.text = "${t.card}"; kTotal.text = "${t.total}"
+        sCash.text = money(t.sumCash); sCard.text = money(t.sumCard); sTotal.text = money(t.sum)
+        kPay.text = if (t.sum == 0) "Ціна: готівка ${money(Prices.cash)}, безнал ${money(Prices.card)} за підйом"
+        else "Оплачено: ${money(t.paid)}   ·   Не оплачено: ${money(t.unpaid)}"
         kSigned.text = if (t.filled == 0) "За цей місяць ще немає записів"
         else "Підписано днів: ${t.signed} з ${t.filled}"
         syncTv.text = when {
@@ -348,13 +404,26 @@ class MainActivity : Activity() {
             val we = wd == 0 || wd == 6
             val date = tv("${Cal.pad(x.d)}  ${Cal.DOW[wd]}", 15f, if (we) RED else INK, true)
             fun n(v: Int, c: Int) = tv("$v", 17f, if (v == 0) Color.rgb(200, 196, 186) else c, true)
-            val st = when (d.status()) {
-                2 -> tv("✓ Підписано", 13f, CASH, true)
-                3 -> tv("Змінено", 13f, RED, true)
-                1 -> tv("Чекає підпису", 12f, MUTED, true)
-                else -> tv("", 12f)
+            val sign = when (d.status()) {
+                2 -> "<font color='#1d7a3a'><b>✓ Підписано</b></font>"
+                3 -> "<font color='#b3261e'><b>Змінено</b></font>"
+                1 -> "<font color='#66625a'>Чекає підпису</font>"
+                else -> ""
             }
-            val row = rowLayout(date, n(d.cash, CASH), n(d.card, CARD), n(d.total, INK), st).apply {
+            val pay = when (d.payStatus()) {
+                3 -> "<font color='#1d7a3a'><b>Оплачено</b></font>"
+                2 -> "<font color='#b26a00'><b>Оплата 1 з 2</b></font>"
+                4 -> "<font color='#b3261e'><b>Сума змінена</b></font>"
+                1 -> "<font color='#66625a'>Не оплачено</font>"
+                else -> ""
+            }
+            val st = TextView(this).apply {
+                textSize = 12f
+                text = Html.fromHtml(listOf(sign, pay).filter { it.isNotEmpty() }.joinToString("<br>"))
+            }
+            val sumTv = tv(if (d.amount == 0) "—" else money(d.amount), 13f,
+                if (d.amount == 0) Color.rgb(200, 196, 186) else INK, true)
+            val row = rowLayout(date, n(d.cash, CASH), n(d.card, CARD), sumTv, st).apply {
                 setPadding(dp(8), dp(10), dp(6), dp(10))
                 minimumHeight = dp(52)
                 background = rounded(if (we) GREY else Color.WHITE, 12,
@@ -425,9 +494,45 @@ class MainActivity : Activity() {
         val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(8), dp(16), 0) }
         val steps = LinearLayout(this)
         val l = lp(0, -2, 1f); l.setMargins(dp(4), 0, dp(4), 0)
-        steps.addView(stepper("Готівка", cash, CASH) { cash = it }, l)
-        steps.addView(stepper("Безнал", card, CARD) { card = it }, LinearLayout.LayoutParams(l))
+        steps.addView(stepper("Готівка", cash, CASH) { cash = it; stepHook() }, l)
+        steps.addView(stepper("Безнал", card, CARD) { card = it; stepHook() }, LinearLayout.LayoutParams(l))
         body.addView(steps)
+        // prices and sum
+        fun priceField(v: Int) = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER; setText("$v"); textSize = 16f; gravity = Gravity.END
+        }
+        val pCash = priceField(d.pc)
+        val pCard = priceField(d.pk)
+        val prices = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(0, dp(8), 0, 0) }
+        prices.addView(tv("Ціна гот.", 13f, CASH, true)); prices.addView(pCash, lp(0, -2, 1f))
+        prices.addView(tv("  безнал", 13f, CARD, true)); prices.addView(pCard, lp(0, -2, 1f))
+        prices.addView(tv(" грн", 13f, MUTED))
+        body.addView(prices)
+        val sumTv = tv("", 18f, INK, true).apply { setPadding(0, dp(4), 0, 0) }
+        body.addView(sumTv)
+        fun price(e: EditText, def: Int) = e.text.toString().trim().toIntOrNull()?.takeIf { it >= 0 } ?: def
+        fun amountNow() = cash * price(pCash, d.pc) + card * price(pCard, d.pk)
+        val payBox = CheckBox(this).apply { textSize = 15f; isChecked = d.payA }
+        fun upd() {
+            val a = amountNow()
+            sumTv.text = "Сума: ${money(a)}  (гот. ${money(cash * price(pCash, d.pc))}, безнал ${money(card * price(pCard, d.pk))})"
+            payBox.text = "Підтверджую оплату ${money(a)}"
+        }
+        val watcher = object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun afterTextChanged(s: Editable?) { upd() }
+        }
+        pCash.addTextChangedListener(watcher); pCard.addTextChangedListener(watcher)
+        stepHook = { upd() }
+        upd()
+        body.addView(payBox)
+        val opPay = when {
+            d.payO && d.payOAmt == d.amount -> "Погрузчик підтвердив оплату ${money(d.payOAmt)}"
+            d.payO -> "Погрузчик підтверджував ${money(d.payOAmt)}, але сума змінилась"
+            else -> "Погрузчик ще не підтвердив оплату"
+        }
+        body.addView(tv(opPay, 13f, if (d.payO && d.payOAmt == d.amount) CASH else MUTED))
         val note = EditText(this).apply { hint = "Примітка: клієнт, авто, вантаж…"; setText(d.note); textSize = 16f }
         body.addView(note)
         val st = when (d.status()) {
@@ -445,13 +550,22 @@ class MainActivity : Activity() {
             .setView(ScrollView(this).apply { addView(body) })
             .setPositiveButton("Зберегти") { _, _ ->
                 val n = note.text.toString().trim()
-                if (cash != d.cash || card != d.card || n != d.note) {
-                    val nd = Store.days.getOrPut(x.key) { Day() }
-                    nd.cash = cash; nd.card = card; nd.note = n; nd.editAt = System.currentTimeMillis()
-                    saved()
+                val pc = price(pCash, d.pc); val pk = price(pCard, d.pk)
+                val nd = Store.days.getOrPut(x.key) { Day() }
+                var changed = false
+                val now = System.currentTimeMillis()
+                if (cash != d.cash || card != d.card || n != d.note || pc != d.pc || pk != d.pk || (nd.editAt == 0L && (cash + card) > 0)) {
+                    nd.cash = cash; nd.card = card; nd.note = n; nd.priceCash = pc; nd.priceCard = pk
+                    nd.editAt = now; changed = true
                 }
+                val a = nd.amount
+                if (payBox.isChecked != nd.payA || (payBox.isChecked && nd.payAAmt != a)) {
+                    nd.payA = payBox.isChecked; nd.payAAmt = if (payBox.isChecked) a else 0; nd.payAAt = now; changed = true
+                }
+                if (changed) saved()
             }
             .setNegativeButton("Скасувати", null)
+            .setOnDismissListener { stepHook = {} }
             .show()
     }
 
@@ -462,10 +576,27 @@ class MainActivity : Activity() {
             return
         }
         val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(8), dp(16), 0) }
-        body.addView(tv("Готівка: ${d.cash}", 18f, CASH, true))
-        body.addView(tv("Безнал: ${d.card}", 18f, CARD, true))
-        body.addView(tv("Разом: ${d.total}", 18f, INK, true))
+        body.addView(tv("Готівка: ${d.cash} × ${money(d.pc)} = ${money(d.sumCash)}", 16f, CASH, true))
+        body.addView(tv("Безнал: ${d.card} × ${money(d.pk)} = ${money(d.sumCard)}", 16f, CARD, true))
+        body.addView(tv("Сума: ${money(d.amount)}  (підйомів ${d.total})", 18f, INK, true))
         if (d.note.isNotBlank()) body.addView(tv("Примітка: ${d.note}", 14f, MUTED))
+        val payBox = CheckBox(this).apply {
+            textSize = 15f; isChecked = d.payO
+            text = if (d.payO && d.payOAmt != d.amount) "Підтверджую оплату ${money(d.amount)} (раніше було ${money(d.payOAmt)} — зніміть і поставте знову)"
+            else "Підтверджую оплату ${money(d.amount)}"
+            setOnCheckedChangeListener { _, on ->
+                val nd = Store.days.getOrPut(x.key) { Day() }
+                nd.payO = on; nd.payOAmt = if (on) nd.amount else 0; nd.payOAt = System.currentTimeMillis()
+                text = "Підтверджую оплату ${money(nd.amount)}"
+                saved()
+            }
+        }
+        body.addView(payBox)
+        body.addView(tv(when {
+            d.payA && d.payAAmt == d.amount -> "Адміністратор підтвердив оплату ${money(d.payAAmt)}"
+            d.payA -> "Адміністратор підтверджував ${money(d.payAAmt)}, але сума змінилась"
+            else -> "Адміністратор ще не підтвердив оплату"
+        }, 13f, if (d.payA && d.payAAmt == d.amount) CASH else MUTED))
         val status = d.status()
         if (status == 3) body.addView(tv("Адміністратор змінив цифри після вашого підпису (було: готівка ${d.sigCash}, безнал ${d.sigCard}).", 13f, RED).apply { setPadding(0, dp(6), 0, 0) })
         val signedNow = status == 2
@@ -515,10 +646,12 @@ class MainActivity : Activity() {
             val d = Store.get(x.key)
             if (d.status() == 0) continue
             val s = when (d.status()) { 2 -> "підписано"; 3 -> "змінено після підпису"; else -> "без підпису" }
-            sb.append("${Cal.pad(x.d)}.${Cal.pad(x.m + 1)}: готівка ${d.cash}, безнал ${d.card}, разом ${d.total} — $s\n")
+            val p = when (d.payStatus()) { 3 -> "оплачено"; 2 -> "оплату підтвердив один"; 4 -> "сума змінена після оплати"; else -> "не оплачено" }
+            sb.append("${Cal.pad(x.d)}.${Cal.pad(x.m + 1)}: готівка ${d.cash} (${money(d.sumCash)}), безнал ${d.card} (${money(d.sumCard)}), сума ${money(d.amount)} — $s, $p\n")
         }
         val t = Cal.monthTotal(i)
-        sb.append("РАЗОМ: готівка ${t.cash}, безнал ${t.card}, всього ${t.total}. Підписано днів ${t.signed} з ${t.filled}.")
+        sb.append("РАЗОМ: готівка ${t.cash} підйомів (${money(t.sumCash)}), безнал ${t.card} (${money(t.sumCard)}), всього ${t.total} підйомів на ${money(t.sum)}.\n")
+        sb.append("Оплачено: ${money(t.paid)}. Не оплачено: ${money(t.unpaid)}. Підписано днів ${t.signed} з ${t.filled}.")
         return sb.toString()
     }
 
@@ -533,15 +666,17 @@ class MainActivity : Activity() {
             val cells = arrayOf(a, b, c, d, e).map { tv(it, 13f, INK, bold) }.toTypedArray()
             body.addView(rowLayout(*cells).apply { setPadding(dp(4), dp(6), dp(4), dp(6)); setBackgroundColor(bg) })
         }
-        line("Місяць", "Гот.", "Безн.", "Разом", "Підп.", true, GREY)
-        var c = 0; var k = 0; var s = 0; var f = 0
+        fun g(v: Int) = money(v).removeSuffix(" грн")
+        line("Місяць", "Гот.", "Безн.", "Сума, грн", "Оплач., грн", true, GREY)
+        var c = 0; var k = 0; var sum = 0; var paid = 0
         Cal.months.forEachIndexed { i, (y, m) ->
             val t = Cal.monthTotal(i)
-            c += t.cash; k += t.card; s += t.signed; f += t.filled
-            line("${Cal.MON[m].take(3)} ${y % 100}", "${t.cash}", "${t.card}", "${t.total}", "${t.signed}/${t.filled}", false,
+            c += t.cash; k += t.card; sum += t.sum; paid += t.paid
+            line("${Cal.MON[m].take(3)} ${y % 100}", "${t.cash}", "${t.card}", g(t.sum), g(t.paid), false,
                 if (i == cur) Color.rgb(253, 236, 179) else Color.WHITE)
         }
-        line("УСЬОГО", "$c", "$k", "${c + k}", "$s/$f", true, YELLOW)
+        line("УСЬОГО", "$c", "$k", g(sum), g(paid), true, YELLOW)
+        body.addView(tv("Не оплачено всього: ${money(sum - paid)}", 15f, if (sum - paid > 0) RED else CASH, true).apply { setPadding(dp(4), dp(10), 0, 0) })
         AlertDialog.Builder(this).setTitle("Підсумок 09.12.2026 – 31.12.2027")
             .setView(ScrollView(this).apply { addView(body) })
             .setPositiveButton("Закрити", null).show()

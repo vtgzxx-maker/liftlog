@@ -110,6 +110,13 @@ object Cloud {
             d.optJSONObject("e")?.let { e ->
                 day.cash = e.optInt("cash"); day.card = e.optInt("card")
                 day.note = e.optString("note"); day.editAt = e.optLong("editAt")
+                day.priceCash = e.optInt("priceCash"); day.priceCard = e.optInt("priceCard")
+            }
+            d.optJSONObject("pa")?.let { a ->
+                day.payA = a.optBoolean("paid"); day.payAAmt = a.optInt("amount"); day.payAAt = a.optLong("at")
+            }
+            d.optJSONObject("po")?.let { a ->
+                day.payO = a.optBoolean("paid"); day.payOAmt = a.optInt("amount"); day.payOAt = a.optLong("at")
             }
             d.optJSONObject("s")?.let { s ->
                 day.signed = s.optBoolean("signed"); day.sigCash = s.optInt("sigCash")
@@ -122,6 +129,10 @@ object Cloud {
 
     fun editJson(d: Day): JSONObject = JSONObject()
         .put("cash", d.cash).put("card", d.card).put("note", d.note).put("editAt", d.editAt)
+        .put("priceCash", d.priceCash).put("priceCard", d.priceCard)
+
+    fun payAJson(d: Day): JSONObject = JSONObject().put("paid", d.payA).put("amount", d.payAAmt).put("at", d.payAAt)
+    fun payOJson(d: Day): JSONObject = JSONObject().put("paid", d.payO).put("amount", d.payOAmt).put("at", d.payOAt)
 
     fun sigJson(d: Day): JSONObject = JSONObject()
         .put("signed", d.signed).put("sigCash", d.sigCash).put("sigCard", d.sigCard)

@@ -185,7 +185,7 @@ object Cal {
     }
 
     class Tot(var cash: Int = 0, var card: Int = 0, var signed: Int = 0, var filled: Int = 0,
-              var sumCash: Int = 0, var sumCard: Int = 0, var paid: Int = 0) {
+              var sumCash: Int = 0, var sumCard: Int = 0, var paid: Int = 0, var half: Int = 0) {
         val total get() = cash + card
         val sum get() = sumCash + sumCard
         val unpaid get() = sum - paid
@@ -198,6 +198,7 @@ object Cal {
             t.cash += d.cash; t.card += d.card
             t.sumCash += d.sumCash; t.sumCard += d.sumCard
             if (d.payStatus() == 3) t.paid += d.amount
+            if (d.payStatus() == 2 || d.payStatus() == 4) t.half += d.amount
             val s = d.status()
             if (s != 0) t.filled++
             if (s == 2) t.signed++

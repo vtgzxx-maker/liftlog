@@ -72,6 +72,8 @@ class MainActivity : Activity() {
     private lateinit var kTotal: TextView
     private lateinit var kSigned: TextView
     private lateinit var kPay: TextView
+    private lateinit var kUnpaid: TextView
+    private lateinit var payBar: View
     private lateinit var sCash: TextView
     private lateinit var sCard: TextView
     private lateinit var sTotal: TextView
@@ -331,8 +333,21 @@ class MainActivity : Activity() {
         box("Безнал", Color.rgb(157, 189, 255)).let { kCard = it.first; sCard = it.second }
         box("Разом", YELLOW).let { kTotal = it.first; sTotal = it.second }
         head.addView(kpi)
-        kPay = tv("", 14f, INK, true).apply { setPadding(dp(3), dp(8), 0, 0) }
-        head.addView(kPay)
+        val payBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; background = rounded(Color.WHITE, 12)
+            setPadding(dp(12), dp(8), dp(12), dp(10))
+        }
+        kPay = tv("", 16f, CASH, true)
+        payBox.addView(kPay)
+        payBar = View(this)
+        val track = android.widget.FrameLayout(this).apply { background = rounded(GREY, 4) }
+        track.addView(payBar, android.widget.FrameLayout.LayoutParams(0, dp(8)))
+        val tl = lp(-1, dp(8)); tl.setMargins(0, dp(6), 0, dp(4))
+        payBox.addView(track, tl)
+        kUnpaid = tv("", 13f, INK, true)
+        payBox.addView(kUnpaid)
+        val pl = lp(-1, -2); pl.setMargins(dp(3), dp(10), dp(3), 0)
+        head.addView(payBox, pl)
         kSigned = tv("", 13f, INK, true).apply { setPadding(dp(3), dp(2), 0, 0) }
         head.addView(kSigned)
         syncTv = tv("", 12f, INK).apply { setPadding(dp(3), dp(2), 0, 0) }
@@ -385,8 +400,20 @@ class MainActivity : Activity() {
         val t = Cal.monthTotal(cur)
         kCash.text = "${t.cash}"; kCard.text = "${t.card}"; kTotal.text = "${t.total}"
         sCash.text = money(t.sumCash); sCard.text = money(t.sumCard); sTotal.text = money(t.sum)
-        kPay.text = if (t.sum == 0) "Ціна: готівка ${money(Prices.cash)}, безнал ${money(Prices.card)} за підйом"
-        else "Оплачено: ${money(t.paid)}   ·   Не оплачено: ${money(t.unpaid)}"
+        kPay.text = "Сплачено за ${Cal.MON[m].lowercase()}: ${money(t.paid)}" + if (t.sum > 0) " з ${money(t.sum)}" else ""
+        kUnpaid.text = when {
+            t.sum == 0 -> "Ціна: готівка ${money(Prices.cash)}, безнал ${money(Prices.card)} за підйом"
+            t.half > 0 -> "Не сплачено: ${money(t.unpaid)}  (з них ${money(t.half)} чекає другого підтвердження)"
+            else -> "Не сплачено: ${money(t.unpaid)}"
+        }
+        kUnpaid.setTextColor(if (t.unpaid > 0) RED else CASH)
+        val track = payBar.parent as View
+        track.post {
+            val w = if (t.sum > 0) (track.width * t.paid.toLong() / t.sum).toInt() else 0
+            payBar.layoutParams = payBar.layoutParams.apply { width = w }
+            payBar.background = rounded(CASH, 4)
+            payBar.requestLayout()
+        }
         kSigned.text = if (t.filled == 0) "За цей місяць ще немає записів"
         else "Підписано днів: ${t.signed} з ${t.filled}"
         syncTv.text = when {
